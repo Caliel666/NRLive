@@ -1,0 +1,9 @@
+FidelityFX Optical Flow and the FidelityFX Vulkan backend, as the layer builds them.
+
+- api/, backend/vk/, framegeneration/fsr3/: files of the AMD FidelityFX SDK 2.4 (Kits/FidelityFX), unchanged.
+  MIT license (LICENSE-MIT.txt, from the SDK's docs/license.md, which lists these files under it).
+- gen/: the Optical Flow shaders compiled to SPIR-V (*_permutations.h) and the copy / densify shaders of the
+  guides (opti_vk_*.hlsl, opti_vk_guides_spirv.h), as tools/gen_ffx_opticalflow.ps1 -Spirv of our OptiScaler fork
+  makes them (GPL-3.0; the densify shader is the one of the fork's D3D12 final image).
+
+src/ffx_glue.h and src/ffx_compat/miniz.h (ours) are forced in / put first so these files build inside the layer.

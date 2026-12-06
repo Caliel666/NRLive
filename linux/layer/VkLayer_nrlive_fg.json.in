@@ -7,6 +7,6 @@
     "library_arch": "@NRL_ARCH@",
     "api_version": "1.3.0",
     "implementation_version": "1",
-    "description": "NRLive frame generation (phase 0: frame insertion)"@NRL_IMPLICIT@
+    "description": "NRLive frame generation (OpenFG on the final image)"@NRL_IMPLICIT@
   }
 }

@@ -1,0 +1,1 @@
+struct C{uint w,h;};[[vk::push_constant]] C c; Texture2D<float4> src:register(t0);[[vk::image_format("rgba8")]] RWTexture2D<float4> dst:register(u0); [numthreads(8,8,1)] void main(uint3 p:SV_DispatchThreadID){if(p.x<c.w&&p.y<c.h)dst[p.xy]=src.Load(int3(p.xy,0));}

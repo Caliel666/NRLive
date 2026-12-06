@@ -2,11 +2,19 @@
 // NRLive frame generation as a Vulkan layer (Linux / Proton: DXVK and vkd3d-proton
 // present through native Vulkan, so every game reaches vkQueuePresentKHR here).
 //
-// Phase 0: frame insertion only. At each present of a single swapchain the layer
-// acquires a second image of the same swapchain, copies the game's frame into it
-// (optionally with a magenta square, NRLIVE_FG_MARK=1) and presents it before the
-// real one, so the display gets two presents per game frame. Phase 1 puts the
-// OpenFG final-image chain where the copy is.
+// Phase 1: OpenFG 2X on the final image. At each present of a single swapchain the
+// layer acquires a second image of the same swapchain and records, after the game's
+// semaphores: motion from the game's frame (guides.cpp, FidelityFX Optical Flow),
+// then OpenFG's frame between the previous real frame and this one, written into the
+// acquired image (NRLIVE_FG_MARK=1 puts a magenta square on it). The generated
+// frame is presented before the real one, so the display gets two presents per game
+// frame (FIFO: each held for a refresh).
+//
+// OpenFG (our runtime, built into the library) needs the extensions and features of
+// its kernels on the game's device (OfgPrepareVkDeviceChain at vkCreateDevice), its
+// kernels in openfg/ beside the library and the weights of the user's own
+// nvngx_dlssg.dll (NRLIVE_FG_DLSSG=<path>). Anything missing or failing: the frame is
+// presented as the game gave it, with the reason in the log.
 //
 // Off (NRLIVE_FG unset or not "1" at vkCreateDevice) the device gets the next
 // layer's functions straight from vkGetDeviceProcAddr: nothing is intercepted.
@@ -14,13 +22,20 @@
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 
+#include "guides.h"
+#include "openfg_api.h"
+
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -61,8 +76,11 @@ void logf(const char* fmt, ...) {
   std::fflush(g_logFile);
 }
 
+void ofgLog(int level, const char* message) { logf("OpenFG%s: %s", level == 2 ? " error" : "", message); }
+
 struct InstanceData {
   VkInstance instance = VK_NULL_HANDLE;
+  uint32_t apiVersion = VK_API_VERSION_1_0;
   PFN_vkGetInstanceProcAddr gipa = nullptr;
   PFN_vkDestroyInstance DestroyInstance = nullptr;
   PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
@@ -71,12 +89,12 @@ struct InstanceData {
   PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR = nullptr;
 };
 
-// One per frame in flight: the inserted frame's command buffer and its semaphores.
+// One per frame in flight: the generated frame's command buffer and its semaphores.
 struct Slot {
   VkCommandBuffer cmd = VK_NULL_HANDLE;
   VkFence fence = VK_NULL_HANDLE;
-  VkSemaphore acquired = VK_NULL_HANDLE;       // the inserted image is ours
-  VkSemaphore insertedReady = VK_NULL_HANDLE;  // present of the inserted image waits on it
+  VkSemaphore acquired = VK_NULL_HANDLE;       // the generated frame's image is ours
+  VkSemaphore insertedReady = VK_NULL_HANDLE;  // present of the generated frame waits on it
   VkSemaphore realReady = VK_NULL_HANDLE;      // present of the game's image waits on it
   bool submitted = false;
 };
@@ -84,10 +102,18 @@ struct Slot {
 struct Swapchain {
   VkSwapchainKHR handle = VK_NULL_HANDLE;
   VkFormat format = VK_FORMAT_UNDEFINED;
+  VkColorSpaceKHR colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
   VkExtent2D extent{};
   std::vector<VkImage> images;
-  bool insert = false;
-  bool markerBlit = false;
+  std::vector<VkImageView> views;   // sampled views the guides read the game's frame through
+  bool generate = false;            // usage and size fit: OpenFG is (being) made for it
+
+  // made on a thread of its own (pipelines and weights take seconds): 0 building, 1 ready, -1 off
+  std::atomic<int> state{0};
+  std::thread builder;
+  nrl::Guides guides;
+  OfgContext* ofg = nullptr;
+  uint64_t frame = 0;
 
   uint32_t family = UINT32_MAX;
   VkCommandPool pool = VK_NULL_HANDLE;
@@ -112,7 +138,8 @@ struct Swapchain {
   X(CmdPipelineBarrier) X(CmdCopyImage) X(CmdBlitImage) X(CmdClearColorImage) \
   X(CreateSemaphore) X(DestroySemaphore) X(CreateFence) X(DestroyFence) \
   X(WaitForFences) X(ResetFences) X(CreateImage) X(DestroyImage) \
-  X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindImageMemory)
+  X(GetImageMemoryRequirements) X(AllocateMemory) X(FreeMemory) X(BindImageMemory) \
+  X(CreateImageView) X(DestroyImageView)
 
 struct DeviceData {
   VkDevice device = VK_NULL_HANDLE;
@@ -121,6 +148,7 @@ struct DeviceData {
   PFN_vkSetDeviceLoaderData setLoaderData = nullptr;
   bool active = false;
   bool mark = false;
+  std::wstring dlssg;   // NRLIVE_FG_DLSSG: the user's nvngx_dlssg.dll
   std::vector<VkQueueFamilyProperties> families;
   std::unordered_map<VkQueue, uint32_t> queueFamily;
   std::unordered_map<VkSwapchainKHR, std::unique_ptr<Swapchain>> swapchains;
@@ -146,6 +174,17 @@ DeviceData* deviceOf(const void* handle) {
   return it == g_devices.end() ? nullptr : it->second.get();
 }
 
+// the swapchain formats OpenFG takes (8-bit, HDR10 / 10-bit SDR, scRGB)
+bool formatOk(VkFormat f) {
+  switch (f) {
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R8G8B8A8_UNORM:
+    case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_R16G16B16A16_SFLOAT:
+      return true;
+    default:
+      return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Per-swapchain resources
 
@@ -163,13 +202,26 @@ void destroySlots(DeviceData* d, Swapchain* sc) {
   sc->family = UINT32_MAX;
 }
 
+// before the swapchain goes: the builder done, our command buffers done, then what read its images
+void releaseGenerator(DeviceData* d, Swapchain* sc) {
+  if (sc->builder.joinable()) sc->builder.join();
+  for (Slot& s : sc->slots)
+    if (s.submitted) d->WaitForFences(d->device, 1, &s.fence, VK_TRUE, kFenceTimeoutNs);
+  if (sc->ofg) OfgDestroyNow(sc->ofg);
+  sc->ofg = nullptr;
+  sc->guides.destroy();
+  for (VkImageView v : sc->views) d->DestroyImageView(d->device, v, nullptr);
+  sc->views.clear();
+}
+
 void destroySwapchainData(DeviceData* d, Swapchain* sc) {
+  releaseGenerator(d, sc);
   destroySlots(d, sc);
   if (sc->marker) d->DestroyImage(d->device, sc->marker, nullptr);
   if (sc->markerMemory) d->FreeMemory(d->device, sc->markerMemory, nullptr);
   sc->marker = VK_NULL_HANDLE;
   sc->markerMemory = VK_NULL_HANDLE;
-  logf("swapchain %ux%u closed: %llu presents, %llu frames inserted, %llu skipped",
+  logf("swapchain %ux%u closed: %llu presents, %llu frames generated, %llu skipped",
        sc->extent.width, sc->extent.height, (unsigned long long)sc->presents,
        (unsigned long long)sc->inserted, (unsigned long long)sc->skipped);
 }
@@ -240,8 +292,61 @@ bool createMarker(DeviceData* d, Swapchain* sc) {
          d->BindImageMemory(d->device, sc->marker, sc->markerMemory, 0) == VK_SUCCESS;
 }
 
+// The guides and the OpenFG context of a swapchain, on the builder thread.
+void buildGenerator(DeviceData* d, Swapchain* sc) {
+  const char* why = nullptr;
+  for (VkImage image : sc->images) {
+    VkImageViewCreateInfo vci{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vci.image = image;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = sc->format;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkImageView view = VK_NULL_HANDLE;
+    if (d->CreateImageView(d->device, &vci, nullptr, &view) != VK_SUCCESS) {
+      why = "image views of the swapchain failed";
+      break;
+    }
+    sc->views.push_back(view);
+  }
+
+  nrl::GuidesDevice gd;
+  gd.instance = d->instance->instance;
+  gd.physical = d->physical;
+  gd.device = d->device;
+  gd.gipa = d->instance->gipa;
+  gd.gdpa = d->GetDeviceProcAddr;
+  if (!why && !sc->guides.create(gd, sc->extent.width, sc->extent.height, sc->views,
+                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+    why = sc->guides.status();
+
+  std::string error;
+  if (!why) {
+    OfgCreateInfo ci{};
+    ci.size = sizeof(ci);
+    ci.width = sc->extent.width;
+    ci.height = sc->extent.height;
+    ci.format = static_cast<uint32_t>(sc->format);
+    ci.dlssg_dll = d->dlssg.c_str();
+    ci.log = ofgLog;
+    ci.preset = OFG_PRESET_C;
+    // HDR10 swapchains are worked on in the SDR-like space, as OptiScaler does
+    ci.color_space = sc->format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                     sc->colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
+    OfgVkDevice vk{sizeof(vk), d->physical, d->device, reinterpret_cast<void*>(d->GetDeviceProcAddr),
+                   reinterpret_cast<void*>(d->instance->gipa), d->instance->instance};
+    if (OfgCreateVk(&ci, &vk, &sc->ofg) != OFG_OK) {
+      error = OfgGetLastError(nullptr);
+      why = error.c_str();
+      sc->ofg = nullptr;
+    }
+  }
+  if (why) logf("swapchain %ux%u: no frame generation, %s", sc->extent.width, sc->extent.height, why);
+  else logf("swapchain %ux%u: OpenFG ready, frame generation on", sc->extent.width, sc->extent.height);
+  sc->state = why ? -1 : 1;
+}
+
 // ---------------------------------------------------------------------------
-// The inserted frame
+// The generated frame
 
 void imageBarrier(DeviceData* d, VkCommandBuffer cmd, VkImage image,
                   VkImageLayout from, VkImageLayout to,
@@ -259,9 +364,9 @@ void imageBarrier(DeviceData* d, VkCommandBuffer cmd, VkImage image,
   d->CmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 
-void recordInsert(DeviceData* d, Swapchain* sc, VkCommandBuffer cmd, VkImage real, VkImage inserted) {
+void recordMarker(DeviceData* d, Swapchain* sc, VkCommandBuffer cmd, VkImage inserted) {
   const VkPipelineStageFlags T = VK_PIPELINE_STAGE_TRANSFER_BIT;
-  if (sc->marker && !sc->markerReady) {
+  if (!sc->markerReady) {
     imageBarrier(d, cmd, sc->marker, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                  0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, T);
     const VkClearColorValue magenta{{1.0f, 0.0f, 1.0f, 1.0f}};
@@ -270,38 +375,83 @@ void recordInsert(DeviceData* d, Swapchain* sc, VkCommandBuffer cmd, VkImage rea
     imageBarrier(d, cmd, sc->marker, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                  VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT, T, T);
   }
+  imageBarrier(d, cmd, inserted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, T);
+  const int32_t side = static_cast<int32_t>(std::max(16u, sc->extent.height / 8));
+  const int32_t x = static_cast<int32_t>(sc->extent.width / 32);
+  const int32_t y = static_cast<int32_t>(sc->extent.height / 32);
+  VkImageBlit blit{};
+  blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  blit.srcOffsets[1] = {8, 8, 1};
+  blit.dstSubresource = blit.srcSubresource;
+  blit.dstOffsets[0] = {x, y, 0};
+  blit.dstOffsets[1] = {std::min(x + side, static_cast<int32_t>(sc->extent.width)),
+                        std::min(y + side, static_cast<int32_t>(sc->extent.height)), 1};
+  d->CmdBlitImage(cmd, sc->marker, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                  inserted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+}
 
-  // The game's image is in PRESENT_SRC (its semaphores, waited at TRANSFER, order
-  // its writes before us); the acquired one is overwritten whole.
+// Guides from the game's frame, OpenFG's inputs and its frame between the previous real one and this one into the
+// acquired image. The game's image goes PRESENT_SRC -> SHADER_READ_ONLY (the guides sample it, OpenFG copies from it
+// and puts it back) -> PRESENT_SRC; the acquired one UNDEFINED -> TRANSFER_DST (OpenFG writes it) -> PRESENT_SRC.
+bool recordGenerate(DeviceData* d, Swapchain* sc, VkCommandBuffer cmd, uint32_t realIndex, VkImage inserted) {
+  const VkImage real = sc->images[realIndex];
+  const VkPipelineStageFlags all = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+  imageBarrier(d, cmd, real, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+               0, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT, all, all);
+  imageBarrier(d, cmd, inserted, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+               0, VK_ACCESS_TRANSFER_WRITE_BIT, all, all);
+
+  const bool valid = sc->guides.record(cmd, realIndex);
+  const uint32_t w = sc->extent.width, h = sc->extent.height;
+  OfgVkImage depth{(uint64_t)(sc->guides.depth()), VK_FORMAT_R32_SFLOAT, w, h};
+  OfgVkImage motion{(uint64_t)(sc->guides.motion()), VK_FORMAT_R16G16_SFLOAT, w, h};
+  OfgVkImage back{(uint64_t)(real), static_cast<uint32_t>(sc->format), w, h};
+  OfgVkImage out{(uint64_t)(inserted), static_cast<uint32_t>(sc->format), w, h};
+
+  // motion in pixels at output size; no camera (identity), flat depth; without flow yet, no history
+  OfgFrameInputs fi{};
+  fi.size = sizeof(fi);
+  fi.depth = {&depth, VK_IMAGE_LAYOUT_GENERAL};
+  fi.motion_vectors = {&motion, VK_IMAGE_LAYOUT_GENERAL};
+  fi.mv_scale[0] = 1.0f / static_cast<float>(w);
+  fi.mv_scale[1] = 1.0f / static_cast<float>(h);
+  fi.reset = valid ? 0 : 1;
+  const uint32_t slot = static_cast<uint32_t>(sc->frame++ % OFG_SLOTS);
+
+  OfgGenerateDesc gd{};
+  gd.size = sizeof(gd);
+  gd.backbuffer = {&back, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+  gd.outputs[0] = {&out, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL};
+  gd.count = 1;
+  uint32_t interpolated = 0;
+  OfgResult r = OfgRecordFrameInputs(sc->ofg, cmd, slot, &fi);
+  if (r == OFG_OK) r = OfgRecordGenerate(sc->ofg, cmd, slot, &gd, &interpolated);
+  if (r != OFG_OK) {
+    logf("OpenFG recording failed (%d): %s; frame generation off", static_cast<int>(r), OfgGetLastError(sc->ofg));
+    return false;
+  }
+  if (sc->marker) recordMarker(d, sc, cmd, inserted);
+
+  imageBarrier(d, cmd, real, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+               0, 0, all, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+  imageBarrier(d, cmd, inserted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+               VK_ACCESS_MEMORY_WRITE_BIT, 0, all, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+  return true;
+}
+
+void recordCopy(DeviceData* d, Swapchain* sc, VkCommandBuffer cmd, VkImage real, VkImage inserted) {
+  const VkPipelineStageFlags T = VK_PIPELINE_STAGE_TRANSFER_BIT;
   imageBarrier(d, cmd, real, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                0, VK_ACCESS_TRANSFER_READ_BIT, T, T);
   imageBarrier(d, cmd, inserted, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                0, VK_ACCESS_TRANSFER_WRITE_BIT, T, T);
-
   VkImageCopy region{};
   region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
   region.dstSubresource = region.srcSubresource;
   region.extent = {sc->extent.width, sc->extent.height, 1};
-  d->CmdCopyImage(cmd, real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                  inserted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-  if (sc->marker) {
-    imageBarrier(d, cmd, inserted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                 VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, T, T);
-    const int32_t side = static_cast<int32_t>(std::max(16u, sc->extent.height / 8));
-    const int32_t x = static_cast<int32_t>(sc->extent.width / 32);
-    const int32_t y = static_cast<int32_t>(sc->extent.height / 32);
-    VkImageBlit blit{};
-    blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    blit.srcOffsets[1] = {8, 8, 1};
-    blit.dstSubresource = blit.srcSubresource;
-    blit.dstOffsets[0] = {x, y, 0};
-    blit.dstOffsets[1] = {std::min(x + side, static_cast<int32_t>(sc->extent.width)),
-                          std::min(y + side, static_cast<int32_t>(sc->extent.height)), 1};
-    d->CmdBlitImage(cmd, sc->marker, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                    inserted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
-  }
-
+  d->CmdCopyImage(cmd, real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, inserted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                  &region);
   imageBarrier(d, cmd, real, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                0, 0, T, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
   imageBarrier(d, cmd, inserted, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -315,12 +465,12 @@ VkResult worse(VkResult a, VkResult b) {
 }
 
 // false: nothing was done, the caller presents the frame as given
-bool presentWithInsert(DeviceData* d, Swapchain* sc, VkQueue queue, uint32_t family,
-                       const VkPresentInfoKHR* info, VkResult* result) {
+bool presentWithFrame(DeviceData* d, Swapchain* sc, VkQueue queue, uint32_t family,
+                      const VkPresentInfoKHR* info, VkResult* result) {
   if (sc->family != family && !createSlots(d, sc, family)) {
-    logf("command pool / sync objects for queue family %u failed: frame insertion off", family);
+    logf("command pool / sync objects for queue family %u failed: frame generation off", family);
     destroySlots(d, sc);
-    sc->insert = false;
+    sc->generate = false;
     return false;
   }
 
@@ -334,19 +484,27 @@ bool presentWithInsert(DeviceData* d, Swapchain* sc, VkQueue queue, uint32_t fam
                                                   s.acquired, VK_NULL_HANDLE, &index);
   if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) return false;
 
-  // From here the acquired image has to be presented.
+  // From here the acquired image has to be presented (and its semaphore waited on).
   const uint32_t realIndex = info->pImageIndices[0];
   d->ResetFences(d->device, 1, &s.fence);
   d->ResetCommandBuffer(s.cmd, 0);
   VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   d->BeginCommandBuffer(s.cmd, &bi);
-  recordInsert(d, sc, s.cmd, sc->images[realIndex], sc->images[index]);
+  const bool recorded = recordGenerate(d, sc, s.cmd, realIndex, sc->images[index]);
+  if (!recorded) {
+    // OpenFG refused the recording: the acquired image (it has to be presented) gets a copy of the real frame,
+    // and frame generation stops
+    d->ResetCommandBuffer(s.cmd, 0);
+    d->BeginCommandBuffer(s.cmd, &bi);
+    recordCopy(d, sc, s.cmd, sc->images[realIndex], sc->images[index]);
+    sc->generate = false;
+  }
   d->EndCommandBuffer(s.cmd);
 
   std::vector<VkSemaphore> waits(info->pWaitSemaphores, info->pWaitSemaphores + info->waitSemaphoreCount);
   waits.push_back(s.acquired);
-  std::vector<VkPipelineStageFlags> stages(waits.size(), VK_PIPELINE_STAGE_TRANSFER_BIT);
+  std::vector<VkPipelineStageFlags> stages(waits.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
   const VkSemaphore signals[2] = {s.insertedReady, s.realReady};
   VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
   si.waitSemaphoreCount = static_cast<uint32_t>(waits.size());
@@ -362,7 +520,7 @@ bool presentWithInsert(DeviceData* d, Swapchain* sc, VkQueue queue, uint32_t fam
     return true;
   }
   s.submitted = true;
-  sc->markerReady = sc->marker != VK_NULL_HANDLE;
+  sc->markerReady = sc->marker != VK_NULL_HANDLE && recorded;
   sc->next = (sc->next + 1) % static_cast<uint32_t>(sc->slots.size());
 
   VkPresentInfoKHR inserted{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -378,7 +536,7 @@ bool presentWithInsert(DeviceData* d, Swapchain* sc, VkQueue queue, uint32_t fam
   real.pWaitSemaphores = &s.realReady;
   const VkResult second = d->QueuePresentKHR(queue, &real);
 
-  ++sc->inserted;
+  if (recorded) ++sc->inserted;
   *result = worse(second, worse(first, acquire));
   return true;
 }
@@ -409,26 +567,36 @@ VKAPI_ATTR VkResult VKAPI_CALL nrlCreateSwapchainKHR(VkDevice device, const VkSw
   DeviceData* d = deviceOf(device);
   VkSwapchainCreateInfoKHR ci = *info;
   const char* why = nullptr;
+  char size[96];
 
   VkSurfaceCapabilitiesKHR caps{};
-  const VkImageUsageFlags transfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  const VkImageUsageFlags usage =
+      VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  const VkExtent2D e = info->imageExtent;
   if (!d->instance->GetPhysicalDeviceSurfaceCapabilitiesKHR ||
       d->instance->GetPhysicalDeviceSurfaceCapabilitiesKHR(d->physical, info->surface, &caps) != VK_SUCCESS)
     why = "surface capabilities unavailable";
-  else if ((caps.supportedUsageFlags & transfer) != transfer)
-    why = "the surface does not allow transfer usage";
+  else if ((caps.supportedUsageFlags & usage) != usage)
+    why = "the surface does not allow transfer + sampled usage";
   else if (info->imageArrayLayers != 1)
     why = "layered swapchain";
+  else if (!formatOk(info->imageFormat))
+    why = "a swapchain format OpenFG does not take";
+  else if (e.width < 1026 || e.width > 4096 || e.height > 2880) {
+    std::snprintf(size, sizeof(size), "OpenFG takes 1026 to 4096 wide and up to 2880 lines, not %ux%u", e.width,
+                  e.height);
+    why = size;
+  }
 
   if (!why) {
-    ci.imageUsage |= transfer;
-    // one image more: the game holds one while the layer acquires the inserted one
+    ci.imageUsage |= usage;
+    // one image more: the game holds one while the layer acquires the generated one
     if (!caps.maxImageCount || ci.minImageCount < caps.maxImageCount) ++ci.minImageCount;
   }
 
   VkResult r = d->CreateSwapchainKHR(device, &ci, allocator, swapchain);
   if (r != VK_SUCCESS && !why) {
-    why = "the swapchain with transfer usage failed";
+    why = "the swapchain with transfer + sampled usage failed";
     r = d->CreateSwapchainKHR(device, info, allocator, swapchain);
   }
   if (r != VK_SUCCESS) return r;
@@ -436,14 +604,15 @@ VKAPI_ATTR VkResult VKAPI_CALL nrlCreateSwapchainKHR(VkDevice device, const VkSw
   auto sc = std::make_unique<Swapchain>();
   sc->handle = *swapchain;
   sc->format = info->imageFormat;
+  sc->colorSpace = info->imageColorSpace;
   sc->extent = info->imageExtent;
-  sc->insert = !why;
+  sc->generate = !why;
   uint32_t count = 0;
   d->GetSwapchainImagesKHR(device, *swapchain, &count, nullptr);
   sc->images.resize(count);
   d->GetSwapchainImagesKHR(device, *swapchain, &count, sc->images.data());
 
-  if (sc->insert && d->mark) {
+  if (sc->generate && d->mark) {
     VkFormatProperties dst{}, src{};
     d->instance->GetPhysicalDeviceFormatProperties(d->physical, sc->format, &dst);
     d->instance->GetPhysicalDeviceFormatProperties(d->physical, VK_FORMAT_R8G8B8A8_UNORM, &src);
@@ -458,9 +627,12 @@ VKAPI_ATTR VkResult VKAPI_CALL nrlCreateSwapchainKHR(VkDevice device, const VkSw
 
   logf("swapchain %ux%u format %d, %u images (asked %u), present mode %d: %s%s", info->imageExtent.width,
        info->imageExtent.height, static_cast<int>(info->imageFormat), count, info->minImageCount,
-       static_cast<int>(info->presentMode), why ? "passthrough, " : "frame insertion on",
+       static_cast<int>(info->presentMode), why ? "passthrough, " : "frame generation, building OpenFG",
        why ? why : (sc->marker ? " (marker)" : ""));
 
+  Swapchain* p = sc.get();
+  if (p->generate) p->builder = std::thread(buildGenerator, d, p);
+  else p->state = -1;
   std::lock_guard<std::mutex> lock(g_mutex);
   d->swapchains[*swapchain] = std::move(sc);
   return VK_SUCCESS;
@@ -478,6 +650,7 @@ VKAPI_ATTR void VKAPI_CALL nrlDestroySwapchainKHR(VkDevice device, VkSwapchainKH
       d->swapchains.erase(it);
     }
   }
+  if (sc) releaseGenerator(d, sc.get());
   d->DestroySwapchainKHR(device, swapchain, allocator);
   if (sc) destroySwapchainData(d, sc.get());
 }
@@ -496,17 +669,23 @@ VKAPI_ATTR VkResult VKAPI_CALL nrlQueuePresentKHR(VkQueue queue, const VkPresent
   if (!sc) return d->QueuePresentKHR(queue, info);
 
   ++sc->presents;
-  // the copy needs a queue that takes transfer commands (graphics and compute do)
-  const VkQueueFlags transfer = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+  if (sc->state != 0 && sc->builder.joinable()) sc->builder.join();   // built (or failed): the thread is done
+  // OpenFG records compute and transfer work: a queue of a family that takes compute
   VkResult result = VK_SUCCESS;
-  if (!sc->insert || family >= d->families.size() || !(d->families[family].queueFlags & transfer) ||
-      !presentWithInsert(d, sc, queue, family, info, &result)) {
-    if (sc->insert) ++sc->skipped;
+  if (!sc->generate || sc->state != 1 || family >= d->families.size() ||
+      !(d->families[family].queueFlags & VK_QUEUE_COMPUTE_BIT) ||
+      !presentWithFrame(d, sc, queue, family, info, &result)) {
+    if (sc->generate && sc->state == 1) ++sc->skipped;
     result = d->QueuePresentKHR(queue, info);
   }
-  if (sc->presents % 1000 == 0)
-    logf("%llu presents, %llu frames inserted, %llu skipped", (unsigned long long)sc->presents,
-         (unsigned long long)sc->inserted, (unsigned long long)sc->skipped);
+  if (sc->presents % 1000 == 0) {
+    OfgInfo oi{};
+    oi.size = sizeof(oi);
+    if (sc->ofg) OfgGetInfo(sc->ofg, &oi);
+    logf("%llu presents, %llu frames generated (%u interpolated), %llu skipped; GPU %.3f ms real + %.3f ms generated",
+         (unsigned long long)sc->presents, (unsigned long long)sc->inserted, oi.interpolated,
+         (unsigned long long)sc->skipped, oi.gpu_ms_real, oi.gpu_ms_generated);
+  }
   return result;
 }
 
@@ -539,6 +718,15 @@ PFN_vkVoidFunction deviceHook(const char* name, bool active) {
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL nrlGetDeviceProcAddr(VkDevice device, const char* name);
 
+// NRLIVE_FG_DLSSG as a wide path (empty: unset or not a file)
+std::wstring dlssgPath() {
+  const char* p = std::getenv("NRLIVE_FG_DLSSG");
+  if (!p || !*p) return {};
+  std::error_code ec;
+  const std::filesystem::path path(reinterpret_cast<const char8_t*>(p));
+  return std::filesystem::is_regular_file(path, ec) ? path.wstring() : std::wstring();
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL nrlCreateDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info,
                                                const VkAllocationCallbacks* allocator, VkDevice* device) {
   auto* link = static_cast<VkLayerDeviceCreateInfo*>(const_cast<void*>(info->pNext));
@@ -552,12 +740,43 @@ VKAPI_ATTR VkResult VKAPI_CALL nrlCreateDevice(VkPhysicalDevice physical, const 
 
   const PFN_vkGetInstanceProcAddr gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
   const PFN_vkGetDeviceProcAddr gdpa = link->u.pLayerInfo->pfnNextGetDeviceProcAddr;
-  link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+  VkLayerDeviceLink* const below = link->u.pLayerInfo->pNext;
+  link->u.pLayerInfo = below;
 
   InstanceData* inst = instanceOf(physical);
   auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(inst ? inst->instance : VK_NULL_HANDLE, "vkCreateDevice"));
   if (!inst || !create) return VK_ERROR_INITIALIZATION_FAILED;
-  const VkResult r = create(physical, info, allocator, device);
+
+  bool active = envIs("NRLIVE_FG", "1");
+  const std::wstring dlssg = active ? dlssgPath() : std::wstring();
+  if (active && dlssg.empty()) {
+    logf("NRLIVE_FG_DLSSG is not set to the path of an nvngx_dlssg.dll: frame generation off");
+    active = false;
+  }
+
+  // the extensions and features of OpenFG's kernels, added to the game's (put back after the create)
+  VkDeviceCreateInfo prepared{};
+  void* setup = nullptr;
+  if (active) {
+    OfgVkDevice vk{sizeof(vk), physical, nullptr, nullptr, reinterpret_cast<void*>(gipa), inst->instance};
+    if (OfgPrepareVkDeviceChain(&vk, inst->apiVersion, info, &prepared, &setup) != OFG_OK) {
+      logf("OpenFG cannot run on this device (%s): frame generation off", OfgGetLastError(nullptr));
+      active = false;
+    }
+  }
+  VkResult r = create(physical, active ? &prepared : info, allocator, device);
+  if (active) {
+    OfgFinishVkDevice(setup, r == VK_SUCCESS ? *device : nullptr);
+    if (r == VK_SUCCESS) {
+      logf("OpenFG's device additions: %s", OfgGetLastError(nullptr));
+    } else {
+      logf("the device with OpenFG's additions failed (%d): made as the game asked, frame generation off",
+           static_cast<int>(r));
+      active = false;
+      link->u.pLayerInfo = below;   // the layers below took their link off the chain
+      r = create(physical, info, allocator, device);
+    }
+  }
   if (r != VK_SUCCESS) return r;
 
   auto d = std::make_unique<DeviceData>();
@@ -565,8 +784,9 @@ VKAPI_ATTR VkResult VKAPI_CALL nrlCreateDevice(VkPhysicalDevice physical, const 
   d->physical = physical;
   d->instance = inst;
   d->setLoaderData = callback ? callback->u.pfnSetDeviceLoaderData : nullptr;
-  d->active = envIs("NRLIVE_FG", "1");
+  d->active = active;
   d->mark = envIs("NRLIVE_FG_MARK", "1");
+  d->dlssg = dlssg;
 #define NRL_LOAD(name) d->name = reinterpret_cast<PFN_vk##name>(gdpa(*device, "vk" #name));
   NRL_DEVICE_FUNCTIONS(NRL_LOAD)
 #undef NRL_LOAD
@@ -579,7 +799,7 @@ VKAPI_ATTR VkResult VKAPI_CALL nrlCreateDevice(VkPhysicalDevice physical, const 
 
   // swapchain functions only exist with VK_KHR_swapchain on; without them nothing to do
   if (d->active && (!d->CreateSwapchainKHR || !d->QueuePresentKHR || !d->AcquireNextImageKHR)) d->active = false;
-  logf("device created, frame insertion %s", d->active ? "on" : "off (NRLIVE_FG is not 1 or no swapchain)");
+  logf("device created, frame generation %s", d->active ? "on" : "off");
 
   std::lock_guard<std::mutex> lock(g_mutex);
   g_devices[dispatchKey(*device)] = std::move(d);
@@ -607,14 +827,34 @@ VKAPI_ATTR VkResult VKAPI_CALL nrlCreateInstance(const VkInstanceCreateInfo* inf
   if (!link) return VK_ERROR_INITIALIZATION_FAILED;
 
   const PFN_vkGetInstanceProcAddr gipa = link->u.pLayerInfo->pfnNextGetInstanceProcAddr;
-  link->u.pLayerInfo = link->u.pLayerInfo->pNext;
+  VkLayerInstanceLink* const below = link->u.pLayerInfo->pNext;
+  link->u.pLayerInfo = below;
   auto create = reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
   if (!create) return VK_ERROR_INITIALIZATION_FAILED;
-  const VkResult r = create(info, allocator, instance);
+
+  // OpenFG's kernels need a Vulkan 1.3 instance (DXVK and vkd3d-proton ask for it; older apps get it raised)
+  uint32_t api = info->pApplicationInfo ? info->pApplicationInfo->apiVersion : VK_API_VERSION_1_0;
+  if (!api) api = VK_API_VERSION_1_0;
+  VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+  VkInstanceCreateInfo raised = *info;
+  const bool raise = envIs("NRLIVE_FG", "1") && api < VK_API_VERSION_1_3;
+  if (raise) {
+    if (info->pApplicationInfo) app = *info->pApplicationInfo;
+    app.apiVersion = VK_API_VERSION_1_3;
+    raised.pApplicationInfo = &app;
+  }
+  VkResult r = create(raise ? &raised : info, allocator, instance);
+  if (raise && r != VK_SUCCESS) {
+    link->u.pLayerInfo = below;
+    r = create(info, allocator, instance);
+  } else if (raise) {
+    api = VK_API_VERSION_1_3;
+  }
   if (r != VK_SUCCESS) return r;
 
   auto d = std::make_unique<InstanceData>();
   d->instance = *instance;
+  d->apiVersion = api;
   d->gipa = gipa;
 #define NRL_LOAD(name) d->name = reinterpret_cast<PFN_vk##name>(gipa(*instance, "vk" #name));
   NRL_LOAD(DestroyInstance)
